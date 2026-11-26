@@ -57,9 +57,11 @@ resolve_openmp() {
         fi
         OMP_CFLAGS="-Xpreprocessor -fopenmp -I$libomp/include"
         OMP_LIBS="-L$libomp/lib -Wl,-rpath,$libomp/lib -lomp"
+        OMP_TASK_LIBS="$OMP_LIBS"
     else
         OMP_CFLAGS="-fopenmp"
         OMP_LIBS="-fopenmp"
+        OMP_TASK_LIBS="-lgomp"
     fi
 }
 
@@ -142,7 +144,7 @@ omp_backend_object() {
 
 omp_backend_libs() {
     case "$1" in
-        omptask) echo "$OMP_LIBS" ;;
+        omptask) echo "$OMP_TASK_LIBS" ;;
         llvmtask) echo "-L$LLVM_OMP_DIR/lib -Wl,--disable-new-dtags,-rpath,$LLVM_OMP_DIR/lib -lomp -lpthread" ;;
         bolttask) echo "-L$BOLT_DIR/lib -Wl,--disable-new-dtags,-rpath,$BOLT_DIR/lib -lomp -lpthread" ;;
     esac
