@@ -41,6 +41,7 @@ case "$STAGE" in
         ;;
 esac
 PIN="${PIN:-1}"
+export RUN_TIMEOUT="${RUN_TIMEOUT:-1800}"
 CG_CLASS="${CG_CLASS:-B}"
 BT_CLASS_1="${BT_CLASS_1:-A}"
 BT_CLASS_2="${BT_CLASS_2:-B}"

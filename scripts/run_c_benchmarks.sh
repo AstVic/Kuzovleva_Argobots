@@ -44,6 +44,15 @@ CG_CLASS="${CG_CLASS:-B}"
 BT_CLASS="${BT_CLASS:-A}"
 PASSES="${PASSES:-3}"
 PIN="${PIN:-0}"
+RUN_TIMEOUT="${RUN_TIMEOUT:-0}"
+RUN_LIMIT=()
+if [ "$RUN_TIMEOUT" != "0" ]; then
+    if ! command -v timeout >/dev/null 2>&1; then
+        echo "RUN_TIMEOUT задан, но timeout не найден" >&2
+        exit 1
+    fi
+    RUN_LIMIT=(timeout -k 10s "$RUN_TIMEOUT")
+fi
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     CG_CLASSES="$CG_CLASS" BT_CLASSES="$BT_CLASS" "$REPO_ROOT/benchmarks/build.sh"
@@ -93,6 +102,8 @@ fi
         echo "smt: $(cat /sys/devices/system/cpu/smt/control 2>/dev/null || echo n/a)"
     fi
     echo "ABT_SET_AFFINITY: ${ABT_SET_AFFINITY:-unset}"
+    echo "BOLT ABT_THREAD_STACKSIZE: ${ABT_THREAD_STACKSIZE:-1048576}"
+    echo "RUN_TIMEOUT: $RUN_TIMEOUT"
     echo "OMP: OMP_PROC_BIND=${OMP_PROC_BIND:-unset} OMP_PLACES=${OMP_PLACES:-unset} OMP_WAIT_POLICY=${OMP_WAIT_POLICY:-unset}"
     echo "compiler: $(${CC:-cc} --version 2>/dev/null | head -1)"
     echo "clang: $(${CLANG:-clang} --version 2>/dev/null | head -1)"
@@ -195,7 +206,7 @@ expand_specs() {
 run_one() {
     local program="$1" spec="$2" pass="$3" p="$4"
     local label mode bin log stats envs=() seconds status variant config cpus="-" outer inner v
-    local prefix=()
+    local prefix=() exit_code=0
     label=$(spec_label "$spec")
     mode=$(spec_mode "$spec")
     variant=$(variant_of "$mode")
@@ -205,7 +216,8 @@ run_one() {
     case "$mode" in
         seq) ;;
         omp|llvm|llvm_tls|omptask|llvmtask) envs=(OMP_NUM_THREADS="$p") ;;
-        bolt|bolttask) envs=(OMP_NUM_THREADS="$p" KMP_ABT_NUM_ESS="$p") ;;
+        bolt|bolttask) envs=(OMP_NUM_THREADS="$p" KMP_ABT_NUM_ESS="$p"
+                            ABT_THREAD_STACKSIZE="${ABT_THREAD_STACKSIZE:-1048576}") ;;
         *) envs=(ABT_WS_SCHEDULER="$mode" WS_NUM_THREADS="$p" WS_STATS="$stats") ;;
     esac
     for v in $(spec_env "$spec"); do envs+=("$v"); done
@@ -232,10 +244,12 @@ run_one() {
         echo "$program,$(class_for "$program"),$label,$p,$pass,,MISSING,$variant,$config,$cpus" >> "$RUNS_CSV"
         return
     fi
-    if (cd "$OUT" && env ${envs[@]+"${envs[@]}"} ${prefix[@]+"${prefix[@]}"} "$bin") > "$log" 2>&1; then
+    if (cd "$OUT" && env ${envs[@]+"${envs[@]}"} ${RUN_LIMIT[@]+"${RUN_LIMIT[@]}"} ${prefix[@]+"${prefix[@]}"} "$bin") > "$log" 2>&1; then
         status=OK
     else
+        exit_code=$?
         status=FAILED
+        echo "exit_code=$exit_code" >> "$log"
     fi
     if ! grep -qiE "verification (being performed for class [A-Z] *)?successful|verification +successful|verification += +SUCCESSFUL|^ *VERIFICATION SUCCESSFUL" "$log"; then
         status=FAILED
@@ -243,6 +257,9 @@ run_one() {
     seconds=$(awk -F= '/Real time \(nanos\)/{gsub(/ /,"",$2); printf "%.6f", $2 / 1e9; exit}' "$log")
     if [ -z "$seconds" ] || awk -v s="$seconds" 'BEGIN{exit !(s > 86400)}'; then
         status=FAILED
+    fi
+    if [ "$RUN_TIMEOUT" != "0" ] && [ "$exit_code" = "124" ]; then
+        status=TIMEOUT
     fi
     echo "$program,$(class_for "$program"),$label,$p,$pass,$seconds,$status,$variant,$config,$cpus" >> "$RUNS_CSV"
     printf "  P=%-3s %-3s %-10s %-16s %10s %s\n" "$p" "$pass" "$program" "$label" "${seconds:-?}" "$status"
