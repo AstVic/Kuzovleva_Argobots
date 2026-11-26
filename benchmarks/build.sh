@@ -5,6 +5,10 @@
 #   bolt - та же OpenMP-версия с библиотекой BOLT (OpenMP поверх Argobots) вместо libgomp,
 #   llvm - та же OpenMP-версия с библиотекой OpenMP из LLVM на потоках ОС (BOLT без Argobots),
 #   ws   - версия на API рантайма (ws_parallel.h).
+#   llvm_tls - OpenMP-версия с LLVM OpenMP без -fnoopenmp-use-tls (threadprivate в TLS потока ОС),
+#   omptask, llvmtask, bolttask - код версии ws, но API реализован задачами OpenMP
+#              (omp_backend/ws_parallel_omp.c) с libgomp, LLVM OpenMP и BOLT; программа
+#              компилируется тем же $CC, что и ws, с OpenMP собирается только реализация API.
 #
 # Переменные окружения: CG_CLASSES, BT_CLASSES, ARGOBOTS_INSTALL_DIR, BOLT_INSTALL_DIR,
 # LLVM_OMP_INSTALL_DIR, CC, CLANG.
@@ -103,9 +107,54 @@ build_variant() {
             if [ -z "$libdir" ]; then return; fi
             "$CLANG" $CFLAGS -fopenmp -fnoopenmp-use-tls -I"$libdir/include" "$@" -o "$out" \
                 -L"$libdir/lib" -Wl,--disable-new-dtags,-rpath,"$libdir/lib" -lomp -lm ;;
+        llvm_tls)
+            if [ -z "$LLVM_OMP_DIR" ]; then return; fi
+            "$CLANG" $CFLAGS -fopenmp -I"$LLVM_OMP_DIR/include" "$@" -o "$out" \
+                -L"$LLVM_OMP_DIR/lib" -Wl,--disable-new-dtags,-rpath,"$LLVM_OMP_DIR/lib" -lomp -lm ;;
         ws)
             # shellcheck disable=SC2086
             $CC $CFLAGS $WS_CFLAGS "$@" "${WS_SRC[@]}" -o "$out" $WS_LIBS -lm ;;
+        omptask|llvmtask|bolttask)
+            local obj
+            obj="$(omp_backend_object "$variant")"
+            if [ -z "$obj" ]; then return; fi
+            # shellcheck disable=SC2086
+            $CC $CFLAGS -I"$SCHED" "$@" "$obj" -o "$out" $(omp_backend_libs "$variant") -lm ;;
+    esac
+}
+
+omp_backend_object() {
+    local variant="$1" obj="$BUILD/ws_parallel_omp.$1.o" src="$REPO_ROOT/omp_backend/ws_parallel_omp.c"
+    local libdir=""
+    case "$variant" in
+        omptask)
+            if [ -z "$OMP_CFLAGS" ]; then return; fi
+            # shellcheck disable=SC2086
+            $CC $CFLAGS $OMP_CFLAGS -I"$SCHED" -c "$src" -o "$obj" ;;
+        llvmtask|bolttask)
+            libdir="$LLVM_OMP_DIR"
+            if [ "$variant" = "bolttask" ]; then libdir="$BOLT_DIR"; fi
+            if [ -z "$libdir" ]; then return; fi
+            "$CLANG" $CFLAGS -fopenmp -fnoopenmp-use-tls -I"$libdir/include" -I"$SCHED" -c "$src" -o "$obj" ;;
+    esac
+    echo "$obj"
+}
+
+omp_backend_libs() {
+    case "$1" in
+        omptask) echo "$OMP_LIBS" ;;
+        llvmtask) echo "-L$LLVM_OMP_DIR/lib -Wl,--disable-new-dtags,-rpath,$LLVM_OMP_DIR/lib -lomp -lpthread" ;;
+        bolttask) echo "-L$BOLT_DIR/lib -Wl,--disable-new-dtags,-rpath,$BOLT_DIR/lib -lomp -lpthread" ;;
+    esac
+}
+
+VARIANTS="seq omp bolt llvm llvm_tls ws omptask llvmtask bolttask"
+
+source_kind() {
+    case "$1" in
+        omp|bolt|llvm|llvm_tls) echo omp ;;
+        ws|omptask|llvmtask|bolttask) echo ws ;;
+        *) echo "$1" ;;
     esac
 }
 
@@ -115,9 +164,9 @@ build_cg() {
         out="$BUILD/cg/$class"
         mkdir -p "$out"
         cp "$dir/params/npbparams_$class.h" "$out/npbparams.h"
-        for variant in seq omp bolt llvm ws; do
-            local extra=() srcv="$variant"
-            if [ "$variant" = "bolt" ] || [ "$variant" = "llvm" ]; then srcv=omp; fi
+        for variant in $VARIANTS; do
+            local extra=() srcv
+            srcv="$(source_kind "$variant")"
             if [ "$srcv" != "omp" ]; then extra=(-include "$dir/common/omp_serial.h"); fi
             build_variant "$variant" "$out/cg.$variant" ${extra[@]+"${extra[@]}"} -I"$out" -I"$dir" -I"$dir/common" \
                 "$dir/$srcv/cg.c" "$dir/common/c_timers.c" "$dir/common/print_results.c" \
@@ -133,18 +182,18 @@ build_bt() {
         out="$BUILD/bt-mz/$class"
         mkdir -p "$out"
         cp "$dir/params/npbparams_$class.h" "$out/npbparams.h"
-        for variant in seq omp bolt llvm ws; do
+        for variant in $VARIANTS; do
             files=()
             src="$dir/original"
             for f in "$src"/*.c; do
-                if [ "$variant" = "ws" ] && [ -f "$dir/ws/$(basename "$f")" ]; then
+                if [ "$(source_kind "$variant")" = "ws" ] && [ -f "$dir/ws/$(basename "$f")" ]; then
                     files+=("$dir/ws/$(basename "$f")")
                 else
                     files+=("$f")
                 fi
             done
             local extra=()
-            case "$variant" in omp|bolt|llvm) ;; *) extra=(-I"$dir/serial") ;; esac
+            case "$(source_kind "$variant")" in omp) ;; *) extra=(-I"$dir/serial") ;; esac
             build_variant "$variant" "$out/bt-mz.$variant" ${extra[@]+"${extra[@]}"} -I"$out" -I"$src" -I"$dir/common" \
                 "${files[@]}" "$dir/common/c_print_results.c" "$dir/common/c_timers.c" \
                 "$dir/common/wtime.c"
@@ -160,7 +209,11 @@ build_hetero() {
     build_variant omp "$out/hetero.omp" "$src"
     build_variant bolt "$out/hetero.bolt" "$src"
     build_variant llvm "$out/hetero.llvm" "$src"
+    build_variant llvm_tls "$out/hetero.llvm_tls" "$src"
     build_variant ws "$out/hetero.ws" -DHETERO_WS "$src"
+    build_variant omptask "$out/hetero.omptask" -DHETERO_WS "$src"
+    build_variant llvmtask "$out/hetero.llvmtask" -DHETERO_WS "$src"
+    build_variant bolttask "$out/hetero.bolttask" -DHETERO_WS "$src"
     echo "hetero: $(ls "$out" | tr '\n' ' ')"
 }
 

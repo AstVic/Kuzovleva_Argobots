@@ -58,5 +58,52 @@ for p in $THREADS; do
     run new_nolpt "$p" ABT_WS_SCHEDULER=new WS_LPT=0
 done
 
+build_omp_backend_test() {
+    local name="$1" compiler="$2" ompflags="$3" omplibs="$4" out="$BUILD/test_c_api_$1"
+    # shellcheck disable=SC2086
+    if $compiler -O2 -Wall -Wextra -I"$SCHED" -I"$ABT_DIR/include" -c "$SCRIPT_DIR/test_c_api.c" \
+           -o "$BUILD/test_c_api_$name.o" &&
+       $compiler -O2 -Wall -Wextra $ompflags -I"$SCHED" -c "$REPO_ROOT/omp_backend/ws_parallel_omp.c" \
+           -o "$BUILD/ws_parallel_omp_$name.o" &&
+       $compiler "$BUILD/test_c_api_$name.o" "$BUILD/ws_parallel_omp_$name.o" -o "$out" $omplibs; then
+        echo "$out"
+    fi
+}
+
+run_omp_backend() {
+    local name="$1" bin="$2" p log
+    [ -n "$bin" ] || { printf "%-16s пропущено (нет компилятора или библиотеки)\n" "omp_$name"; return; }
+    for p in $THREADS; do
+        log="$RESULTS/omp_${name}_p${p}.txt"
+        if env OMP_NUM_THREADS="$p" KMP_ABT_NUM_ESS="$p" "$bin" > "$log" 2>&1; then
+            printf "%-16s p=%-3s PASSED\n" "omp_$name" "$p"
+        else
+            printf "%-16s p=%-3s FAILED\n" "omp_$name" "$p"
+            status=1
+        fi
+    done
+}
+
+CLANG="${CLANG:-$(command -v clang || true)}"
+if [ "$(uname -s)" = "Darwin" ]; then
+    LIBOMP="$(brew --prefix libomp 2>/dev/null || true)"
+    if [ -n "$LIBOMP" ] && [ -d "$LIBOMP/lib" ]; then
+        run_omp_backend libomp "$(build_omp_backend_test libomp cc "-Xpreprocessor -fopenmp -I$LIBOMP/include" \
+            "-L$LIBOMP/lib -Wl,-rpath,$LIBOMP/lib -lomp")"
+    fi
+else
+    run_omp_backend gomp "$(build_omp_backend_test gomp gcc -fopenmp -fopenmp)"
+    for rt in llvm bolt; do
+        dir="${LLVM_OMP_INSTALL_DIR:-$HOME/llvm-omp-install}"
+        [ "$rt" = bolt ] && dir="${BOLT_INSTALL_DIR:-$HOME/bolt-install}"
+        bin=""
+        if [ -n "$CLANG" ] && [ -f "$dir/lib/libomp.so" ]; then
+            bin="$(build_omp_backend_test "$rt" "$CLANG" "-fopenmp -fnoopenmp-use-tls -I$dir/include" \
+                "-L$dir/lib -Wl,--disable-new-dtags,-rpath,$dir/lib -lomp")"
+        fi
+        run_omp_backend "$rt" "$bin"
+    done
+fi
+
 echo "Результаты: $RESULTS"
 exit $status
