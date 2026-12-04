@@ -87,9 +87,7 @@ resolve_bolt() {
 }
 
 resolve_argobots
-resolve_openmp
-resolve_bolt
-WS_SRC=("$SCHED/ws_parallel.c" "$SCHED/ws_runtime.c" "$SCHED/ws_task.c"
+WS_SRC=("$SCHED/ws_dag.c" "$SCHED/ws_parallel.c" "$SCHED/ws_runtime.c" "$SCHED/ws_task.c"
         "$SCHED/abt_workstealing_scheduler.c" "$SCHED/abt_workstealing_scheduler_cost_aware.c")
 WS_CFLAGS="-I$SCHED -I$ABT_DIR/include"
 WS_LIBS="-L$ABT_DIR/lib -Wl,-rpath,$ABT_DIR/lib -labt -lpthread"
@@ -218,6 +216,25 @@ build_hetero() {
     build_variant bolttask "$out/hetero.bolttask" -DHETERO_WS "$src"
     echo "hetero: $(ls "$out" | tr '\n' ' ')"
 }
+
+build_stencil() {
+    local src="$REPO_ROOT/third_party/argobots/examples/stencil" out="$BUILD/stencil"
+    if [ ! -f "$src/stencil_depend_future.c" ]; then
+        echo "Нет исходников stencil. Выполните git submodule update --init third_party/argobots." >&2
+        return 1
+    fi
+    mkdir -p "$out"
+    $CC $CFLAGS $WS_CFLAGS "$src/stencil_barrier.c" -o "$out/stencil.barrier" $WS_LIBS -lm
+    $CC $CFLAGS $WS_CFLAGS "$src/stencil_depend_future.c" -o "$out/stencil.future" $WS_LIBS -lm
+    build_variant ws "$out/stencil.ws" -I"$src" "$SCRIPT_DIR/stencil/stencil_dag.c"
+}
+
+if [ "${1:-}" = stencil ]; then
+    build_stencil
+    exit
+fi
+resolve_openmp
+resolve_bolt
 
 build_cg
 if [ -d "$SCRIPT_DIR/bt-mz" ]; then build_bt; fi
