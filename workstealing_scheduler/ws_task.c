@@ -196,9 +196,9 @@ long long ws_task_cost_lookup(const void *key, int depth)
 
 /* Назначает оценку новой задаче: явная; иначе подсказка × время на единицу подсказки;
  * иначе половина оценки родителя; иначе история. Оценка родителя уменьшается на отданную часть. */
-static void ws_assign_cost(ws_task_meta *meta)
+static void ws_assign_cost(ws_task_meta *meta, int independent)
 {
-    ws_task_meta *parent = ws_task_self_meta();
+    ws_task_meta *parent = independent ? NULL : ws_task_self_meta();
     meta->parent = parent;
     meta->depth = parent ? parent->depth + 1 : 1;
     if (meta->est <= 0 && meta->hint > 0) {
@@ -317,9 +317,19 @@ static void ws_trampoline(void *p)
     }
 }
 
+static void ws_ready_trampoline(void *p)
+{
+    ws_ready_meta *ready = p;
+    ws_task_meta *meta = &ready->task;
+    long long start = g_cost ? ws_now_ns() : 0;
+    meta->fn(meta->arg);
+    if (g_cost) ws_cost_complete(meta, ws_now_ns() - start);
+    ready->finish(meta->arg);
+}
+
 /* Назначает оценку, учитывает задачу в очереди пула и создаёт ULT с переходником. */
 static int ws_spawn_meta(ABT_pool pool, int pool_rank, ws_task_meta *meta,
-                         ABT_thread *newthread)
+                         int independent, ABT_thread *newthread)
 {
     int ret;
 
@@ -333,7 +343,7 @@ static int ws_spawn_meta(ABT_pool pool, int pool_rank, ws_task_meta *meta,
     if (!meta->key) meta->key = (const void *)meta->fn;
     if (meta->hint < 0) meta->hint = 0;
     if (g_cost) {
-        ws_assign_cost(meta);
+        ws_assign_cost(meta, independent);
     } else if (meta->est == 0) {
         meta->est = meta->hint;
     }
@@ -343,7 +353,8 @@ static int ws_spawn_meta(ABT_pool pool, int pool_rank, ws_task_meta *meta,
     meta->sched_est = g_cost_hidden ? 0 : meta->est;
     ws_account_task_created(pool_rank, meta->sched_est);
 
-    ret = ABT_thread_create(pool, ws_trampoline, meta, ABT_THREAD_ATTR_NULL, newthread);
+    ret = ABT_thread_create(pool, independent ? ws_ready_trampoline : ws_trampoline,
+                            meta, ABT_THREAD_ATTR_NULL, newthread);
     if (ret != ABT_SUCCESS) {
         ws_account_task_dispatched(pool_rank, meta->sched_est);
     }
@@ -377,7 +388,7 @@ int ws_thread_create_hint(ABT_pool pool, int pool_rank, void (*fn)(void *), void
     meta->hint = hint;
     meta->key = NULL;
     meta->heap = 1;
-    ret = ws_spawn_meta(pool, pool_rank, meta, newthread);
+    ret = ws_spawn_meta(pool, pool_rank, meta, 0, newthread);
     if (ret != ABT_SUCCESS) {
         free(meta);
     }
@@ -392,7 +403,13 @@ int ws_thread_create_with_meta(ABT_pool pool, int pool_rank, ws_task_meta *meta,
         return ABT_ERR_INV_ARG;
     }
     meta->heap = 0;
-    return ws_spawn_meta(pool, pool_rank, meta, newthread);
+    return ws_spawn_meta(pool, pool_rank, meta, 0, newthread);
+}
+
+int ws_thread_create_independent(ABT_pool pool, int pool_rank, ws_ready_meta *meta)
+{
+    meta->task.heap = 0;
+    return ws_spawn_meta(pool, pool_rank, &meta->task, 1, NULL);
 }
 
 /* Метаданные ULT, если он создан рантаймом (узнаётся по функции-переходнику), иначе NULL. */
@@ -406,7 +423,8 @@ ws_task_meta *ws_task_meta_of(ABT_thread thread)
     }
     /* Сравниваем указатель функции, а не читаем чужую память: у постороннего
      * ULT аргумент может указывать куда угодно. */
-    if (ABT_thread_get_thread_func(thread, &func) != ABT_SUCCESS || func != ws_trampoline) {
+    if (ABT_thread_get_thread_func(thread, &func) != ABT_SUCCESS ||
+        (func != ws_trampoline && func != ws_ready_trampoline)) {
         return NULL;
     }
     if (ABT_thread_get_arg(thread, &arg) != ABT_SUCCESS) {

@@ -48,6 +48,14 @@ int ws_thread_create_hint(ABT_pool pool, int pool_rank, void (*fn)(void *), void
 int ws_thread_create_with_meta(ABT_pool pool, int pool_rank, ws_task_meta *meta,
                                ABT_thread *newthread);
 
+/* Метаданные готовой вершины. finish вызывается после учёта её работы. */
+typedef struct {
+    ws_task_meta task;
+    void (*finish)(void *);
+} ws_ready_meta;
+
+int ws_thread_create_independent(ABT_pool pool, int pool_rank, ws_ready_meta *meta);
+
 /* Метаданные ULT, если он создан ws_thread_create; иначе NULL
  * (primary ULT, проснувшийся после join или барьера, любой чужой ULT). */
 ws_task_meta *ws_task_meta_of(ABT_thread thread);

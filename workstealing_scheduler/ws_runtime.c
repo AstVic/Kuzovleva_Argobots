@@ -376,6 +376,29 @@ int ws_runtime_spawn_hint(void (*fn)(void *), void *arg, long long hint, ws_task
     return spawn_to(spawn_rank(), fn, arg, 0, hint, NULL, meta, thread);
 }
 
+static void run_ready(void *arg)
+{
+    ws_ready_meta *meta = arg;
+    meta->task.fn(meta->task.arg);
+    meta->finish(meta->task.arg);
+}
+
+int ws_runtime_spawn_ready_to(int rank, ws_ready_meta *meta)
+{
+    if (!g_active) return ABT_ERR_UNINITIALIZED;
+    if (rank < 0 || rank >= g_num_xstreams) return ABT_ERR_INV_ARG;
+    if (g_mode == WS_MODE_NEW) {
+        return ws_thread_create_independent(g_pools[rank], rank, meta);
+    }
+    return ABT_thread_create(g_pools[rank], run_ready, meta, ABT_THREAD_ATTR_NULL, NULL);
+}
+
+int ws_runtime_spawn_ready(ws_ready_meta *meta)
+{
+    if (!g_active) return ABT_ERR_UNINITIALIZED;
+    return ws_runtime_spawn_ready_to(spawn_rank(), meta);
+}
+
 /* Число ES по умолчанию: WS_NUM_THREADS или число ядер. */
 int ws_runtime_default_workers(void)
 {

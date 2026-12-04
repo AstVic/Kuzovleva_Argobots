@@ -69,6 +69,11 @@ int ws_runtime_spawn_keyed(void (*fn)(void *), void *arg, long long est, const v
 int ws_runtime_spawn_hint(void (*fn)(void *), void *arg, long long hint, ws_task_meta *meta,
                           ABT_thread *thread);
 
+/* Ставит готовую вершину DAG в пул, связывая оценку с телом вершины.
+ * Работа вершины не относится к ULT, который разблокировал её. */
+int ws_runtime_spawn_ready(ws_ready_meta *meta);
+int ws_runtime_spawn_ready_to(int rank, ws_ready_meta *meta);
+
 /* Кэш пробы размера куска: время на единицу работы цикла с ключом key (телом цикла)
  * на ES вызывающего; 0 - данных нет. WS_GRAIN_CACHE=0 выключает кэш. */
 double ws_runtime_rate_get(const void *key);
