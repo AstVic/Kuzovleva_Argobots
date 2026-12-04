@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,6 +47,35 @@ typedef enum {
  * PATH_COST складывает подсказки в единицах работы, 0 получает вес 1.
  * В обоих приоритетных режимах равные приоритеты обслуживаются в порядке готовности. */
 ws_dag_status ws_dag_run_ordered(ws_dag *graph, ws_dag_policy policy);
+
+/* Суммы времени в наносекундах. Ожидания разных ULT могут перекрываться.
+ * Время выдачи ULT входит во время под мьютексом в режиме WS_DAG_SPAWN_LOCKED. */
+typedef struct {
+    uint64_t lock_calls;
+    uint64_t lock_wait_ns;
+    uint64_t lock_wait_max_ns;
+    uint64_t lock_hold_ns;
+    uint64_t spawn_calls;
+    uint64_t spawn_ns;
+    uint64_t spawn_max_ns;
+} ws_dag_profile;
+
+/* Выполняет тот же граф, заполняя profile заново для каждого запуска.
+ * NULL соответствует обычному запуску без считывания часов. */
+ws_dag_status ws_dag_run_ordered_profiled(ws_dag *graph, ws_dag_policy policy,
+                                         ws_dag_profile *profile);
+
+typedef enum {
+    WS_DAG_SPAWN_LOCKED,
+    WS_DAG_SPAWN_UNLOCKED
+} ws_dag_spawn_mode;
+
+/* Выбирает режим выдачи ULT. В UNLOCKED очередь выбирает вершины и резервирует
+ * слоты под мьютексом. Публикация разных пачек в пулах может перекрываться.
+ * При ошибке функция ждёт окончания уже начатой выдачи и выданных ULT.
+ * NULL отключает замеры. Другие ordered-вызовы используют LOCKED. */
+ws_dag_status ws_dag_run_ordered_with_spawn(ws_dag *graph, ws_dag_policy policy,
+                                           ws_dag_spawn_mode mode, ws_dag_profile *profile);
 
 #ifdef __cplusplus
 }

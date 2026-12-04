@@ -4,6 +4,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <time.h>
 
 typedef struct {
     ws_dag_id successor;
@@ -22,17 +23,34 @@ typedef struct {
 } ws_dag_vertex;
 
 typedef struct {
+    uint64_t elapsed;
+    int attempted;
+} ws_dag_spawn_sample;
+
+/* active учитывает вершины до обработки их завершения. В режиме unlocked
+ * в него входят зарезервированные места, а graph->active держит время жизни
+ * графа до окончания публикации и работы всех выданных ULT. */
+typedef struct {
     ABT_mutex lock;
     ws_dag_id *heap;
+    ws_dag_id *reserved_next;
     size_t *arrival;
     uint64_t *priority;
+    ws_dag_profile *profile;
+    ws_dag_spawn_sample *spawn_samples;
     size_t size;
     size_t issued;
     size_t active;
     int workers;
     int rank;
-    int failed;
+    atomic_int failed;
 } ws_dag_dispatch;
+
+typedef struct {
+    ws_dag_id head;
+    size_t count;
+    int rank;
+} ws_dag_batch;
 
 struct ws_dag {
     ws_dag_vertex *vertices;
@@ -207,15 +225,61 @@ static ws_dag_id pop_ready(ws_dag_dispatch *d)
     return first;
 }
 
+static uint64_t profile_now(void)
+{
+    struct timespec time;
+    clock_gettime(CLOCK_MONOTONIC, &time);
+    return (uint64_t)time.tv_sec * UINT64_C(1000000000) + (uint64_t)time.tv_nsec;
+}
+
+/* Захват возвращает начальную отметку удержания. Счётчики записываются
+ * владельцем того же мьютекса, который защищает очередь. */
+static uint64_t lock_dispatch(ws_dag_dispatch *d)
+{
+    uint64_t before = d->profile ? profile_now() : 0;
+    ABT_mutex_lock(d->lock);
+    if (!d->profile) return 0;
+    uint64_t acquired = profile_now();
+    uint64_t waited = acquired - before;
+    ++d->profile->lock_calls;
+    d->profile->lock_wait_ns += waited;
+    if (waited > d->profile->lock_wait_max_ns) d->profile->lock_wait_max_ns = waited;
+    return acquired;
+}
+
+static void unlock_dispatch(ws_dag_dispatch *d, uint64_t acquired)
+{
+    if (d->profile) d->profile->lock_hold_ns += profile_now() - acquired;
+    ABT_mutex_unlock(d->lock);
+}
+
+static int spawn_ready(ws_dag_vertex *vertex, int rank, uint64_t *elapsed)
+{
+    set_metadata(vertex);
+    uint64_t before = elapsed ? profile_now() : 0;
+    int rc = ws_runtime_spawn_ready_to(rank, &vertex->meta);
+    if (elapsed) *elapsed = profile_now() - before;
+    return rc;
+}
+
+static void record_spawn(ws_dag_profile *profile, uint64_t elapsed)
+{
+    ++profile->spawn_calls;
+    profile->spawn_ns += elapsed;
+    if (elapsed > profile->spawn_max_ns) profile->spawn_max_ns = elapsed;
+}
+
 /* Вызывается под мьютексом. При отказе перестаёт выдавать вершины,
  * а уже выданные завершаются и разблокируют ожидающий ULT. */
-static void dispatch_ready(ws_dag *graph, ws_dag_dispatch *d)
+static void dispatch_locked(ws_dag *graph, ws_dag_dispatch *d)
 {
-    while (!d->failed && d->size && d->active < (size_t)d->workers) {
+    while (d->size && d->active < (size_t)d->workers) {
         ws_dag_vertex *next = &graph->vertices[pop_ready(d)];
-        set_metadata(next);
-        if (ws_runtime_spawn_ready_to(d->rank, &next->meta) != ABT_SUCCESS) {
-            d->failed = 1;
+        uint64_t elapsed;
+        int rc = spawn_ready(next, d->rank, d->profile ? &elapsed : NULL);
+        if (d->profile) record_spawn(d->profile, elapsed);
+        if (rc != ABT_SUCCESS) {
+            atomic_store_explicit(&d->failed, 1, memory_order_relaxed);
             return;
         }
         ++d->active;
@@ -223,24 +287,86 @@ static void dispatch_ready(ws_dag *graph, ws_dag_dispatch *d)
     }
 }
 
+/* Под мьютексом выбирает вершины и учитывает их в лимите ULT до публикации.
+ * Ссылки пачки принадлежат её производителю, каждая вершина выбирается один раз. */
+static ws_dag_batch reserve_ready(ws_dag *graph, ws_dag_dispatch *d)
+{
+    ws_dag_batch batch = {.head = SIZE_MAX, .rank = d->rank};
+    ws_dag_id *tail = &batch.head;
+    while (d->size && d->active < (size_t)d->workers) {
+        ws_dag_id id = pop_ready(d);
+        *tail = id;
+        tail = &d->reserved_next[id];
+        ++batch.count;
+        ++d->active;
+        d->rank = (d->rank + 1) % d->workers;
+    }
+    *tail = SIZE_MAX;
+    if (batch.count) {
+        atomic_fetch_add_explicit(&graph->active, batch.count, memory_order_relaxed);
+    }
+    return batch;
+}
+
+/* Публикует пачку вне мьютекса. Сам производитель остаётся жив до возврата
+ * из этой функции, даже если выданный им ULT уже завершился на другом ES. */
+static void publish_ready(ws_dag *graph, ws_dag_dispatch *d, ws_dag_batch batch)
+{
+    ws_dag_id id = batch.head;
+    int rank = batch.rank;
+    size_t pending = batch.count;
+    for (; pending; --pending) {
+        if (atomic_load_explicit(&d->failed, memory_order_relaxed)) break;
+        ws_dag_spawn_sample *sample = d->spawn_samples ? &d->spawn_samples[id] : NULL;
+        int rc = spawn_ready(&graph->vertices[id], rank, sample ? &sample->elapsed : NULL);
+        if (sample) sample->attempted = 1;
+        if (rc != ABT_SUCCESS) break;
+        id = d->reserved_next[id];
+        rank = (rank + 1) % d->workers;
+    }
+    if (pending) {
+        uint64_t acquired = lock_dispatch(d);
+        atomic_store_explicit(&d->failed, 1, memory_order_relaxed);
+        d->active -= pending;
+        unlock_dispatch(d, acquired);
+        atomic_fetch_sub_explicit(&graph->active, pending, memory_order_acq_rel);
+    }
+}
+
+/* Продолжает выдачу после обновления очереди и освобождает её мьютекс. */
+static void dispatch_and_unlock(ws_dag *graph, ws_dag_dispatch *d, uint64_t acquired, int failed)
+{
+    if (d->reserved_next) {
+        ws_dag_batch batch = {0};
+        if (!failed) batch = reserve_ready(graph, d);
+        unlock_dispatch(d, acquired);
+        if (batch.count) publish_ready(graph, d, batch);
+        producer_done(graph);
+        return;
+    }
+
+    if (!failed) dispatch_locked(graph, d);
+    int done = d->active == 0;
+    ABT_eventual finished = graph->finished;
+    unlock_dispatch(d, acquired);
+    if (done) ABT_eventual_set(finished, NULL, 0);
+}
+
 static void complete_ordered(ws_dag_vertex *vertex)
 {
     ws_dag *graph = vertex->graph;
     ws_dag_dispatch *d = graph->dispatch;
-    ABT_mutex_lock(d->lock);
+    uint64_t acquired = lock_dispatch(d);
     --d->active;
-    if (!d->failed) {
+    int failed = atomic_load_explicit(&d->failed, memory_order_relaxed);
+    if (!failed) {
         for (size_t e = vertex->first_edge; e != SIZE_MAX; e = graph->edges[e].next) {
             ws_dag_id id = graph->edges[e].successor;
             if (atomic_fetch_sub_explicit(&graph->vertices[id].remaining, 1,
                                           memory_order_relaxed) == 1) push_ready(d, id);
         }
-        dispatch_ready(graph, d);
     }
-    int done = d->active == 0;
-    ABT_eventual finished = graph->finished;
-    ABT_mutex_unlock(d->lock);
-    if (done) ABT_eventual_set(finished, NULL, 0);
+    dispatch_and_unlock(graph, d, acquired, failed);
 }
 
 /* RMW на счётчике образуют цепочку happens-before. Последний производитель
@@ -322,10 +448,13 @@ static void set_priorities(const ws_dag *graph, const ws_dag_id *order,
     }
 }
 
-ws_dag_status ws_dag_run_ordered(ws_dag *graph, ws_dag_policy policy)
+ws_dag_status ws_dag_run_ordered_with_spawn(ws_dag *graph, ws_dag_policy policy,
+                                           ws_dag_spawn_mode mode, ws_dag_profile *profile)
 {
+    if (profile) *profile = (ws_dag_profile){0};
     if (!graph || (policy != WS_DAG_FIFO && policy != WS_DAG_PATH_LENGTH &&
                    policy != WS_DAG_PATH_COST)) return WS_DAG_INVALID;
+    if (mode != WS_DAG_SPAWN_LOCKED && mode != WS_DAG_SPAWN_UNLOCKED) return WS_DAG_INVALID;
     if (!graph->count) return WS_DAG_OK;
     if (!can_run()) return WS_DAG_RUNTIME;
 
@@ -336,11 +465,17 @@ ws_dag_status ws_dag_run_ordered(ws_dag *graph, ws_dag_policy policy)
         .arrival = storage,
         .heap = storage + graph->count,
         .priority = calloc(graph->count, sizeof(uint64_t)),
+        .profile = profile,
         .workers = ws_runtime_num_workers()
     };
-    if (!d.priority) {
-        free(storage);
-        return WS_DAG_NOMEM;
+    if (mode == WS_DAG_SPAWN_UNLOCKED) {
+        d.reserved_next = malloc(graph->count * sizeof(*d.reserved_next));
+        if (profile) d.spawn_samples = calloc(graph->count, sizeof(*d.spawn_samples));
+    }
+    if (!d.priority || (mode == WS_DAG_SPAWN_UNLOCKED &&
+                       (!d.reserved_next || (profile && !d.spawn_samples)))) {
+        status = WS_DAG_NOMEM;
+        goto cleanup;
     }
     set_priorities(graph, d.heap, policy, d.priority);
     if (ABT_mutex_create(&d.lock) != ABT_SUCCESS) {
@@ -353,22 +488,38 @@ ws_dag_status ws_dag_run_ordered(ws_dag *graph, ws_dag_policy policy)
         goto cleanup;
     }
     reset_dependencies(graph);
+    if (d.reserved_next) atomic_init(&graph->active, 1);
     graph->dispatch = &d;
     for (size_t i = 0; i < graph->count; ++i) {
         if (!graph->vertices[i].predecessors) push_ready(&d, i);
     }
-    ABT_mutex_lock(d.lock);
-    dispatch_ready(graph, &d);
-    int done = d.active == 0;
-    ABT_mutex_unlock(d.lock);
-    if (done) ABT_eventual_set(graph->finished, NULL, 0);
+    uint64_t acquired = lock_dispatch(&d);
+    dispatch_and_unlock(graph, &d, acquired, 0);
     wait_for_graph(graph);
+    if (d.spawn_samples) {
+        for (size_t i = 0; i < graph->count; ++i) {
+            if (d.spawn_samples[i].attempted) record_spawn(profile, d.spawn_samples[i].elapsed);
+        }
+    }
     graph->dispatch = NULL;
     ABT_mutex_free(&d.lock);
-    status = d.failed ? WS_DAG_RUNTIME : WS_DAG_OK;
+    status = atomic_load_explicit(&d.failed, memory_order_relaxed) ? WS_DAG_RUNTIME : WS_DAG_OK;
 
 cleanup:
+    free(d.spawn_samples);
+    free(d.reserved_next);
     free(d.priority);
     free(storage);
     return status;
+}
+
+ws_dag_status ws_dag_run_ordered_profiled(ws_dag *graph, ws_dag_policy policy,
+                                         ws_dag_profile *profile)
+{
+    return ws_dag_run_ordered_with_spawn(graph, policy, WS_DAG_SPAWN_LOCKED, profile);
+}
+
+ws_dag_status ws_dag_run_ordered(ws_dag *graph, ws_dag_policy policy)
+{
+    return ws_dag_run_ordered_profiled(graph, policy, NULL);
 }

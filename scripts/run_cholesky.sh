@@ -15,17 +15,47 @@ THREADS="${THREADS:-1 4 $(getconf _NPROCESSORS_ONLN)}"
 CC="${CC:-cc}"
 CXX="${CXX:-c++}"
 POLICIES=(fifo path_length path_cost)
+PROFILE="${CHOLESKY_DAG_PROFILE:-0}"
+SPAWN_MODES="${CHOLESKY_DAG_SPAWN_MODES:-locked}"
+RUN_TIMEOUT="${RUN_TIMEOUT:-0}"
 POSITIVE='^[1-9][0-9]{0,8}$'
 
 if ! [[ "$N" =~ $POSITIVE && "$PASSES" =~ $POSITIVE ]]; then
     echo "CHOLESKY_N и PASSES должны быть положительными целыми числами." >&2
     exit 2
 fi
+if [ "$PROFILE" != 0 ] && [ "$PROFILE" != 1 ]; then
+    echo "CHOLESKY_DAG_PROFILE должен быть 0 или 1." >&2
+    exit 2
+fi
 read -r -a tile_list <<< "$TILES"
 read -r -a worker_list <<< "$THREADS"
+read -r -a spawn_list <<< "$SPAWN_MODES"
 if [ "${#tile_list[@]}" -eq 0 ] || [ "${#worker_list[@]}" -eq 0 ]; then
     echo "Укажите хотя бы один размер блока и одно число ES." >&2
     exit 2
+fi
+if [ "${#spawn_list[@]}" -eq 0 ]; then
+    echo "Укажите хотя бы один режим выдачи ULT." >&2
+    exit 2
+fi
+for spawn in "${spawn_list[@]}"; do
+    if [ "$spawn" != locked ] && [ "$spawn" != unlocked ]; then
+        echo "CHOLESKY_DAG_SPAWN_MODES поддерживает locked и unlocked." >&2
+        exit 2
+    fi
+done
+limit=()
+if [ "$RUN_TIMEOUT" != 0 ]; then
+    if ! [[ "$RUN_TIMEOUT" =~ $POSITIVE ]]; then
+        echo "RUN_TIMEOUT задаётся целым числом секунд." >&2
+        exit 2
+    fi
+    if ! command -v timeout >/dev/null 2>&1; then
+        echo "Для RUN_TIMEOUT требуется команда timeout." >&2
+        exit 1
+    fi
+    limit=(timeout -v -k 5s "${RUN_TIMEOUT}s")
 fi
 for tile in "${tile_list[@]}"; do
     if ! [[ "$tile" =~ $POSITIVE ]] || ((N % tile)); then
@@ -93,40 +123,70 @@ mkdir -p "$OUT/logs"
 {
     uname -srm
     printf 'N=%s TILES=%s ES=%s PASSES=%s\n' "$N" "$TILES" "$THREADS" "$PASSES"
-    printf 'Argobots=%s\n' "$ABT"
+    printf 'Argobots=%s\nDAG_PROFILE=%s\nDAG_SPAWN_MODES=%s\nRUN_TIMEOUT=%s\nABT_SET_AFFINITY=%s\n' \
+        "$ABT" "$PROFILE" "$SPAWN_MODES" "$RUN_TIMEOUT" "${ABT_SET_AFFINITY:-unset}"
+    if [ "$SYSTEM" = Linux ]; then
+        awk '/^Cpus_allowed_list:|^Mems_allowed_list:/{print}' /proc/self/status
+    fi
     "$CC" --version
     "$CXX" --version
 } > "$OUT/environment.txt"
 RESULTS="$OUT/runs.csv"
-printf 'matrix,tile,threads,pass,policy,execute_s,build_s,residual,status\n' > "$RESULTS"
+printf 'matrix,tile,threads,pass,policy,execute_s,build_s,residual,status,spawn_mode\n' > "$RESULTS"
+PROFILE_RESULTS="$OUT/dag_profile.csv"
+PROFILE_ROW='^[0-9]+(,[0-9]+){6}$'
+if [ "$PROFILE" = 1 ]; then
+    printf '%s\n' 'matrix,tile,threads,pass,policy,execute_s,lock_calls,lock_wait_ns,lock_wait_max_ns,lock_hold_ns,spawn_calls,spawn_ns,spawn_max_ns,spawn_mode' > "$PROFILE_RESULTS"
+fi
+
+run_case() {
+    local tile="$1" p="$2" pass="$3" policy="$4" spawn="$5"
+    local log="$OUT/logs/n${N}_b${tile}_es${p}_p${pass}_${policy}_${spawn}.txt"
+    local rc=0 status=FAILED execute="" build="" residual="" metrics
+    env ABT_WS_SCHEDULER=new WS_COST=off WS_STATS= OPENBLAS_NUM_THREADS=1 \
+        OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 CHOLESKY_DAG_PROFILE="$PROFILE" \
+        CHOLESKY_DAG_SPAWN="$spawn" ${limit[@]+"${limit[@]}"} \
+        "$BUILD/cholesky_dag" "$N" "$tile" "$p" "$policy" > "$log" 2>&1 || rc=$?
+    if [ "$RUN_TIMEOUT" != 0 ] && grep -q '^timeout: sending signal ' "$log"; then
+        status=TIMEOUT
+    elif [ "$rc" = 0 ] && grep -Fxq 'Validation succeeded.' "$log"; then
+        execute="$(awk -F': ' '/^DAG execute /{print $2}' "$log")"
+        build="$(awk -F': ' '/^DAG build /{print $2}' "$log")"
+        residual="$(awk -F': ' '/^Relative residual: /{print $2}' "$log")"
+        if [[ -n "$execute" && -n "$build" && -n "$residual" ]]; then status=OK; fi
+    fi
+    if [ "$status" = OK ] && [ "$PROFILE" = 1 ]; then
+        metrics="$(awk -F': ' '/^DAG profile /{print $2}' "$log")"
+        if [[ "$metrics" =~ $PROFILE_ROW ]]; then
+            printf '%s,%s,%s,%s,%s,%s,%s,%s\n' \
+                "$N" "$tile" "$p" "$pass" "$policy" "$execute" "$metrics" "$spawn" >> "$PROFILE_RESULTS"
+        else
+            status=PROFILE_MISSING
+        fi
+    fi
+    if [ "$status" != OK ]; then failures=$((failures+1)); fi
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+        "$N" "$tile" "$p" "$pass" "$policy" "$execute" "$build" "$residual" "$status" "$spawn" >> "$RESULTS"
+    printf 'Блок %s, ES %s, проход %s, %-11s %-8s %s %s\n' \
+        "$tile" "$p" "$pass" "$policy" "$spawn" "$status" "$execute"
+}
+
 failures=0
 for tile in "${tile_list[@]}"; do
     for p in "${worker_list[@]}"; do
         for ((pass=1; pass<=PASSES; ++pass)); do
             for ((offset=0; offset<${#POLICIES[@]}; ++offset)); do
                 policy="${POLICIES[(offset + pass - 1) % ${#POLICIES[@]}]}"
-                log="$OUT/logs/n${N}_b${tile}_es${p}_p${pass}_$policy.txt"
-                status=FAILED
-                execute="" build="" residual=""
-                if env ABT_WS_SCHEDULER=new WS_COST=off WS_STATS= OPENBLAS_NUM_THREADS=1 \
-                       OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
-                       "$BUILD/cholesky_dag" "$N" "$tile" "$p" "$policy" > "$log" 2>&1 &&
-                   grep -Fxq 'Validation succeeded.' "$log"; then
-                    execute="$(awk -F': ' '/^DAG execute /{print $2}' "$log")"
-                    build="$(awk -F': ' '/^DAG build /{print $2}' "$log")"
-                    residual="$(awk -F': ' '/^Relative residual: /{print $2}' "$log")"
-                    if [[ -n "$execute" && -n "$build" && -n "$residual" ]]; then status=OK; fi
-                fi
-                if [ "$status" != OK ]; then failures=$((failures+1)); fi
-                printf '%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
-                    "$N" "$tile" "$p" "$pass" "$policy" "$execute" "$build" "$residual" "$status" >> "$RESULTS"
-                printf 'Блок %s, ES %s, проход %s, %-11s %s %s\n' \
-                    "$tile" "$p" "$pass" "$policy" "$status" "$execute"
+                for ((i=0; i<${#spawn_list[@]}; ++i)); do
+                    spawn="${spawn_list[(i + pass - 1) % ${#spawn_list[@]}]}"
+                    run_case "$tile" "$p" "$pass" "$policy" "$spawn"
+                done
             done
         done
     done
 done
 printf 'Результаты: %s\n' "$RESULTS"
+if [ "$PROFILE" = 1 ]; then printf 'Профиль: %s\n' "$PROFILE_RESULTS"; fi
 if [ "$failures" -gt 0 ]; then
     printf 'Неудачных запусков: %s\n' "$failures" >&2
     exit 1

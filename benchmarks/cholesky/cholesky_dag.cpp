@@ -138,6 +138,14 @@ ws_dag_policy parse_policy(std::string_view text)
     throw std::invalid_argument("Expected fifo, path_length or path_cost");
 }
 
+ws_dag_spawn_mode spawn_mode()
+{
+    const char *value = std::getenv("CHOLESKY_DAG_SPAWN");
+    if (!value || std::string_view(value) == "locked") return WS_DAG_SPAWN_LOCKED;
+    if (std::string_view(value) == "unlocked") return WS_DAG_SPAWN_UNLOCKED;
+    throw std::invalid_argument("CHOLESKY_DAG_SPAWN must be locked or unlocked");
+}
+
 }  // namespace
 
 int main(int argc, char **argv)
@@ -150,6 +158,7 @@ try {
     int tile = positive_int(argv[2]);
     int workers = positive_int(argv[3]);
     ws_dag_policy policy = parse_policy(argv[4]);
+    ws_dag_spawn_mode mode = spawn_mode();
     if (size % tile != 0) throw std::invalid_argument("TILE must divide N");
 
     ensure_single_threaded_blas();
@@ -165,8 +174,12 @@ try {
     build_graph(graph.get(), matrix, tiles, tile, tasks);
     auto built = clock::now();
     if (ws_init(workers) != 0) throw std::runtime_error("Cannot initialize Argobots");
+    const char *profile_env = std::getenv("CHOLESKY_DAG_PROFILE");
+    bool profile_enabled = profile_env && std::string_view(profile_env) == "1";
+    ws_dag_profile profile;
     auto ready = clock::now();
-    ws_dag_status status = ws_dag_run_ordered(graph.get(), policy);
+    ws_dag_status status = ws_dag_run_ordered_with_spawn(graph.get(), policy, mode,
+                                                        profile_enabled ? &profile : nullptr);
     auto finished = clock::now();
     ws_finalize();
     check(status);
@@ -176,6 +189,11 @@ try {
               << "DAG build (s): " << std::chrono::duration<double>(built - started).count() << '\n'
               << "DAG execute (s): " << std::chrono::duration<double>(finished - ready).count() << '\n'
               << std::scientific << "Relative residual: " << residual << '\n';
+    if (profile_enabled) {
+        std::cout << "DAG profile (ns): " << profile.lock_calls << ',' << profile.lock_wait_ns
+                  << ',' << profile.lock_wait_max_ns << ',' << profile.lock_hold_ns << ','
+                  << profile.spawn_calls << ',' << profile.spawn_ns << ',' << profile.spawn_max_ns << '\n';
+    }
     if (!(residual <= 1e-10)) {
         std::cerr << "Validation failed.\n";
         return 1;

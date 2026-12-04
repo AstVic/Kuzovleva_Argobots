@@ -59,13 +59,29 @@ static void test_graph(void)
     }
     assert(ws_dag_add_edge(graph, ids[0], ids[4]) == WS_DAG_OK);
 
-    for (int repeat = 0; repeat < 20; ++repeat) {
+    for (int repeat = 0; repeat < 42; ++repeat) {
         for (size_t i = 0; i < NODES; ++i) {
             tasks[i].value = 0;
             atomic_store_explicit(&tasks[i].visits, 0, memory_order_relaxed);
         }
-        ws_dag_status status = repeat % 4 == 0
-            ? ws_dag_run(graph) : ws_dag_run_ordered(graph, (ws_dag_policy)(repeat % 4 - 1));
+        int variant = repeat % 7;
+        ws_dag_status status;
+        if (variant == 0) {
+            status = ws_dag_run(graph);
+        } else {
+            ws_dag_policy policy = (ws_dag_policy)((variant - 1) % 3);
+            ws_dag_spawn_mode mode = variant <= 3 ? WS_DAG_SPAWN_LOCKED : WS_DAG_SPAWN_UNLOCKED;
+            ws_dag_profile profile;
+            int profiled = repeat % 2 == 0;
+            status = ws_dag_run_ordered_with_spawn(graph, policy, mode, profiled ? &profile : NULL);
+            if (profiled) {
+                assert(profile.lock_calls == NODES + 1);
+                assert(profile.spawn_calls == NODES);
+                assert(profile.lock_wait_max_ns <= profile.lock_wait_ns);
+                assert(profile.spawn_max_ns <= profile.spawn_ns);
+                if (mode == WS_DAG_SPAWN_LOCKED) assert(profile.spawn_ns <= profile.lock_hold_ns);
+            }
+        }
         assert(status == WS_DAG_OK);
         for (size_t i = 0; i < NODES; ++i) {
             assert(tasks[i].value == expected[i]);
@@ -74,6 +90,8 @@ static void test_graph(void)
     }
     assert(ws_dag_add_edge(graph, ids[4], ids[0]) == WS_DAG_OK);
     assert(ws_dag_run(graph) == WS_DAG_CYCLE);
+    assert(ws_dag_run_ordered_with_spawn(graph, WS_DAG_PATH_COST,
+                                         WS_DAG_SPAWN_UNLOCKED, NULL) == WS_DAG_CYCLE);
     for (size_t i = 0; i < NODES; ++i) {
         assert(atomic_load_explicit(&tasks[i].visits, memory_order_relaxed) == 1);
     }
@@ -164,8 +182,18 @@ static void test_priority(void)
     assert(ws_dag_run_ordered(graph, WS_DAG_PATH_LENGTH) == WS_DAG_OK);
     assert(position == 5 && order[0] == 1);
     position = 0;
-    assert(ws_dag_run_ordered(graph, WS_DAG_PATH_COST) == WS_DAG_OK);
+    ws_dag_profile profile;
+    assert(ws_dag_run_ordered_profiled(graph, WS_DAG_PATH_COST, &profile) == WS_DAG_OK);
     assert(position == 5 && order[0] == 4);
+    assert(profile.lock_calls == 6 && profile.spawn_calls == 5);
+    assert(profile.lock_wait_max_ns <= profile.lock_wait_ns);
+    assert(profile.spawn_max_ns <= profile.spawn_ns);
+    assert(profile.spawn_ns <= profile.lock_hold_ns);
+    position = 0;
+    assert(ws_dag_run_ordered_with_spawn(graph, WS_DAG_PATH_COST,
+                                         WS_DAG_SPAWN_UNLOCKED, &profile) == WS_DAG_OK);
+    assert(position == 5 && order[0] == 4);
+    assert(profile.lock_calls == 6 && profile.spawn_calls == 5);
     ws_dag_free(graph);
 }
 
