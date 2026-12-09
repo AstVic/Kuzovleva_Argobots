@@ -1,0 +1,1 @@
+diploma-linux-x86_64.zip filter=lfs diff=lfs merge=lfs -text
