@@ -118,6 +118,10 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
         -o "$BUILD/cholesky_dag"
 fi
 
+if [ "${1:-}" = --build-only ]; then
+    exit 0
+fi
+
 OUT="${OUT_DIR:-$ROOT/tests_results/cholesky/$(date -u +%Y%m%d_%H%M%S)_$$}"
 mkdir -p "$OUT/logs"
 {
