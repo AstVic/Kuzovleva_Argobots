@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #ifdef __APPLE__
 #include <Accelerate/Accelerate.h>
@@ -23,6 +24,25 @@
 namespace {
 
 constexpr ws_dag_id no_task = std::numeric_limits<ws_dag_id>::max();
+
+enum class weight_model { type, size, flops };
+
+weight_model parse_model(std::string_view text)
+{
+    if (text == "type") return weight_model::type;
+    if (text == "size") return weight_model::size;
+    if (text == "flops") return weight_model::flops;
+    throw std::invalid_argument("Expected type, size or flops");
+}
+
+// The largest coefficient is 6 (GEMM). Check before any multiplication.
+long long tile_scale(int tile, weight_model model)
+{
+    if (model == weight_model::type) return 1;
+    if (tile > std::numeric_limits<long long>::max() / 6 / tile / tile)
+        throw std::overflow_error("Tile weight overflow");
+    return 1LL * tile * tile * tile;
+}
 
 struct tile_task {
     vector &out;
@@ -87,15 +107,17 @@ void check(ws_dag_status status)
  * order. A diagonal or panel tile is read by other kernels only after
  * its final factor or solve, so tracking the last writer is sufficient. */
 void build_graph(ws_dag *graph, Tiled_vector_matrix &matrix,
-                 int tiles, int tile, std::deque<tile_task> &tasks)
+                 int tiles, int tile, std::deque<tile_task> &tasks, weight_model model)
 {
+    const long long scale = tile_scale(tile, model);
     std::vector<ws_dag_id> last_writer(matrix.size(), no_task);
     auto index = [tiles](int row, int col) {
         return static_cast<std::size_t>(row) * tiles + col;
     };
-    auto add = [&](void (*body)(void *), long long hint, std::size_t out,
+    auto add = [&](void (*body)(void *), long long coefficient, std::size_t out,
                    std::size_t left, std::size_t right) {
         tasks.push_back({matrix[out], matrix[left], matrix[right], tile});
+        const long long hint = model == weight_model::size ? scale : coefficient * scale;
         ws_dag_id id;
         check(ws_dag_add_task(graph, body, &tasks.back(), hint, &id));
         if (last_writer[out] != no_task) check(ws_dag_add_edge(graph, last_writer[out], id));
@@ -150,28 +172,49 @@ ws_dag_spawn_mode spawn_mode()
 
 int main(int argc, char **argv)
 try {
-    if (argc != 5) {
-        std::cerr << "Usage: " << argv[0] << " N TILE ES fifo|path_length|path_cost\n";
+    const bool batch = argc > 1 && std::string_view(argv[1]) == "--batch";
+    if (batch ? argc < 7 : argc != 5) {
+        std::cerr << "Usage: " << argv[0] << " N TILE ES POLICY\n"
+                  << "       " << argv[0] << " --batch TILES ES POLICY MODEL TILE [TILE ...]\n";
         return 2;
     }
-    int size = positive_int(argv[1]);
-    int tile = positive_int(argv[2]);
-    int workers = positive_int(argv[3]);
-    ws_dag_policy policy = parse_policy(argv[4]);
-    ws_dag_spawn_mode mode = spawn_mode();
-    if (size % tile != 0) throw std::invalid_argument("TILE must divide N");
+    const int workers = positive_int(argv[3]);
+    const ws_dag_policy policy = parse_policy(argv[4]);
+    const ws_dag_spawn_mode mode = spawn_mode();
+    const auto model = batch ? parse_model(argv[5]) : weight_model::type;
+    int tiles;
+    std::vector<int> blocks;
+    if (batch) {
+        tiles = positive_int(argv[2]);
+        for (int i = 6; i < argc; ++i) {
+            const int b = positive_int(argv[i]);
+            if (tiles > std::numeric_limits<int>::max() / b)
+                throw std::overflow_error("Matrix dimension overflow");
+            tile_scale(b, model);
+            blocks.push_back(b);
+        }
+    } else {
+        const int size = positive_int(argv[1]);
+        const int tile = positive_int(argv[2]);
+        if (size % tile != 0) throw std::invalid_argument("TILE must divide N");
+        tiles = size / tile;
+        blocks.push_back(tile);
+    }
 
     ensure_single_threaded_blas();
-
-    int tiles = size / tile;
-    auto matrix = gen_tiled_matrix(size, tiles);
+    // Keep every matrix alive until all callbacks and residual checks finish.
+    std::vector<Tiled_vector_matrix> matrices;
+    matrices.reserve(blocks.size());
+    for (int b : blocks) matrices.push_back(gen_tiled_matrix(tiles * b, tiles));
     std::deque<tile_task> tasks;
     std::unique_ptr<ws_dag, decltype(&ws_dag_free)> graph(ws_dag_create(), ws_dag_free);
     if (!graph) throw std::bad_alloc();
 
     using clock = std::chrono::steady_clock;
     auto started = clock::now();
-    build_graph(graph.get(), matrix, tiles, tile, tasks);
+    // Each call owns its last_writer table. Only the ready queue is shared.
+    for (std::size_t i = 0; i < blocks.size(); ++i)
+        build_graph(graph.get(), matrices[i], tiles, blocks[i], tasks, model);
     auto built = clock::now();
     if (ws_init(workers) != 0) throw std::runtime_error("Cannot initialize Argobots");
     const char *profile_env = std::getenv("CHOLESKY_DAG_PROFILE");
@@ -184,7 +227,19 @@ try {
     ws_finalize();
     check(status);
 
-    double residual = cpu::cholesky_residual(size, tiles, matrix);
+    double residual = 0;
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+        const double r = cpu::cholesky_residual(tiles * blocks[i], tiles, matrices[i]);
+        if (!(r >= 0 && r <= 1e-10)) {
+            std::cerr << "Validation failed for matrix " << i << ", residual " << r << '\n';
+            return 1;
+        }
+        if (r > residual) residual = r;
+    }
+    if (batch) {
+        std::cout << "Matrices: " << blocks.size() << '\n'
+                  << "Tasks: " << tasks.size() << '\n';
+    }
     std::cout << std::setprecision(9) << std::fixed
               << "DAG build (s): " << std::chrono::duration<double>(built - started).count() << '\n'
               << "DAG execute (s): " << std::chrono::duration<double>(finished - ready).count() << '\n'
@@ -193,10 +248,6 @@ try {
         std::cout << "DAG profile (ns): " << profile.lock_calls << ',' << profile.lock_wait_ns
                   << ',' << profile.lock_wait_max_ns << ',' << profile.lock_hold_ns << ','
                   << profile.spawn_calls << ',' << profile.spawn_ns << ',' << profile.spawn_max_ns << '\n';
-    }
-    if (!(residual <= 1e-10)) {
-        std::cerr << "Validation failed.\n";
-        return 1;
     }
     std::cout << "Validation succeeded.\n";
     return 0;
